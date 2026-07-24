@@ -1427,6 +1427,99 @@ class OpenAICompatibleBackend(CliBackend):
         return ""
 
 
+_ANTIGRAVITY_ENDPOINT = "https://cloudcode-pa.googleapis.com/v1internal"
+_ANTIGRAVITY_HEADERS = {
+    "X-Goog-Api-Client": "gl-node/22.17.0",
+    "Client-Metadata": "ideType=IDE_UNSPECIFIED,platform=PLATFORM_UNSPECIFIED,pluginType=GEMINI",
+    "User-Agent": "OpenHarness-SkillOpt (antigravity-bridge)",
+}
+_ANTIGRAVITY_LOAD = {
+    "metadata": {"ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"}
+}
+
+
+class AntigravityBackend(CliBackend):
+    """Drives Google Antigravity (Cloud Code Assist) via its OAuth token.
+
+    Speaks the ``/v1internal`` loadCodeAssist + generateContent protocol directly
+    (no OpenAI shape). Config from the environment so no interactive auth:
+
+      SKILLOPT_ANTIGRAVITY_TOKEN     OAuth access token (ya29....)
+      SKILLOPT_ANTIGRAVITY_MODEL     model id (default gemini-3-flash)
+      SKILLOPT_ANTIGRAVITY_PROJECT   optional; auto-resolved via loadCodeAssist
+    """
+
+    name = "antigravity"
+
+    def __init__(self, model: str = "", token: str = "", project: str = "", timeout: int = 600) -> None:
+        super().__init__(model=model or os.environ.get("SKILLOPT_ANTIGRAVITY_MODEL", "") or "gemini-3-flash",
+                         timeout=timeout)
+        self.token = token or os.environ.get("SKILLOPT_ANTIGRAVITY_TOKEN", "")
+        self.project = project or os.environ.get("SKILLOPT_ANTIGRAVITY_PROJECT", "")
+        self.name = f"antigravity:{self.model}"
+
+    def _headers(self) -> dict:
+        import uuid as _u
+        return {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.token}",
+            "x-activity-request-id": str(_u.uuid4()),
+            **_ANTIGRAVITY_HEADERS,
+        }
+
+    def _resolve_project(self, client) -> str:
+        if self.project:
+            return self.project
+        r = client.post(f"{_ANTIGRAVITY_ENDPOINT}:loadCodeAssist", headers=self._headers(), json=_ANTIGRAVITY_LOAD)
+        r.raise_for_status()
+        raw = r.json().get("cloudaicompanionProject")
+        proj = raw.get("id") if isinstance(raw, dict) else raw
+        if not proj:
+            raise RuntimeError("Antigravity account has no Cloud Code Assist project (run `agy` once).")
+        self.project = str(proj)
+        return self.project
+
+    def _call(self, prompt: str, *, max_tokens: int = 1024, retries: int = 4) -> str:
+        import random as _r
+        import time as _t
+        import uuid as _u
+
+        import httpx
+
+        if not self.token:
+            self.last_call_error = "no antigravity token (SKILLOPT_ANTIGRAVITY_TOKEN)"
+            return ""
+        last_exc = None
+        for attempt in range(max(1, retries)):
+            try:
+                with httpx.Client(timeout=self.timeout) as c:
+                    project = self._resolve_project(c)
+                    envelope = {
+                        "project": project,
+                        "model": self.model,
+                        "user_prompt_id": str(_u.uuid4()),
+                        "request": {
+                            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                            "generationConfig": {"maxOutputTokens": max_tokens},
+                        },
+                    }
+                    r = c.post(f"{_ANTIGRAVITY_ENDPOINT}:generateContent", headers=self._headers(), json=envelope)
+                    r.raise_for_status()
+                    payload = r.json()
+                    inner = payload.get("response") or payload
+                    cands = inner.get("candidates") or []
+                    if not cands:
+                        return ""
+                    parts = (cands[0].get("content") or {}).get("parts") or []
+                    return "".join(p.get("text", "") for p in parts if p.get("text")).strip()
+            except Exception as e:  # noqa: BLE001 - retry then surface via last_call_error
+                last_exc = e
+                if attempt < retries - 1:
+                    _t.sleep(min(15.0, (2 ** attempt) * 0.8) + _r.random() * 0.4)
+        self.last_call_error = str(last_exc or "")
+        return ""
+
+
 def get_backend(
     name: str,
     *,
@@ -1437,6 +1530,8 @@ def get_backend(
     project_dir: str = "",
 ) -> Backend:
     n = (name or "mock").strip().lower()
+    if n in {"antigravity", "google_antigravity", "cloudcode", "cloud_code_assist"}:
+        return AntigravityBackend(model=model)
     if n in {"openai", "openai_compatible", "openai-compatible", "lmstudio", "lm_studio", "deepseek", "local"}:
         return OpenAICompatibleBackend(model=model)
     if n in {"claude", "anthropic", "claude_cli", "claude_code"}:
