@@ -1369,6 +1369,64 @@ class AzureResponsesBackend(AzureOpenAIBackend):
         return ""
 
 
+class OpenAICompatibleBackend(CliBackend):
+    """Drives any OpenAI-compatible endpoint (LM Studio, DeepSeek, local servers).
+
+    Unlike the CLI backends this needs no external binary — it speaks the OpenAI
+    Chat Completions API directly via the ``openai`` SDK. Connection config is
+    read from the environment so a caller (e.g. OpenHarness) can point it at a
+    local or self-hosted model with no interactive auth:
+
+      SKILLOPT_OPENAI_BASE_URL   e.g. http://localhost:1234/v1  (LM Studio)
+      SKILLOPT_OPENAI_API_KEY    any non-empty string; keyless local servers ignore it
+      SKILLOPT_OPENAI_MODEL      model id (overrides --model)
+
+    Reuses CliBackend's attempt/judge/reflect prompts and JSON parsing; only
+    ``_call()`` differs. ``openai`` is lazy-imported so mock/CLI paths stay
+    dependency-free.
+    """
+
+    name = "openai"
+
+    def __init__(self, model: str = "", base_url: str = "", api_key: str = "", timeout: int = 600) -> None:
+        resolved_model = model or os.environ.get("SKILLOPT_OPENAI_MODEL", "") or "local-model"
+        super().__init__(model=resolved_model, timeout=timeout)
+        self.base_url = base_url or os.environ.get("SKILLOPT_OPENAI_BASE_URL", "") or "http://localhost:1234/v1"
+        self.api_key = api_key or os.environ.get("SKILLOPT_OPENAI_API_KEY", "") or "not-needed"
+        self.name = f"openai:{self.model}"
+        self._client = None
+
+    def _get_client(self):
+        if self._client is None:
+            from openai import OpenAI
+            self._client = OpenAI(base_url=self.base_url, api_key=self.api_key, max_retries=2, timeout=self.timeout)
+        return self._client
+
+    def _call(self, prompt: str, *, max_tokens: int = 1024, retries: int = 4) -> str:
+        # Transient failures (429/5xx/timeouts) must retry rather than collapse to
+        # "" — an empty response scores 0 and deflates every baseline/after measure.
+        import random as _r
+        import time as _t
+
+        client = self._get_client()
+        last_exc = None
+        for attempt in range(max(1, retries)):
+            try:
+                resp = client.chat.completions.create(
+                    model=self.model,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=max_tokens,
+                    temperature=0.0,
+                )
+                return (resp.choices[0].message.content or "").strip()
+            except Exception as e:  # noqa: BLE001 - retry, then surface via last_call_error
+                last_exc = e
+                if attempt < retries - 1:
+                    _t.sleep(min(15.0, (2 ** attempt) * 0.8) + _r.random() * 0.4)
+        self.last_call_error = str(last_exc or "")
+        return ""
+
+
 def get_backend(
     name: str,
     *,
@@ -1379,6 +1437,8 @@ def get_backend(
     project_dir: str = "",
 ) -> Backend:
     n = (name or "mock").strip().lower()
+    if n in {"openai", "openai_compatible", "openai-compatible", "lmstudio", "lm_studio", "deepseek", "local"}:
+        return OpenAICompatibleBackend(model=model)
     if n in {"claude", "anthropic", "claude_cli", "claude_code"}:
         return ClaudeCliBackend(model=model, claude_path=claude_path)
     if n in {"codex", "codex_cli", "openai_codex"}:
